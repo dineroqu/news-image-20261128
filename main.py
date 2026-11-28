@@ -1,52 +1,54 @@
-"""News-image entry for make.fun competition news-image-20261128.
+"""Front-page builder for the make.fun bounty news-image-20261128.
 
-Composes a 1024x1024 front-page newspaper image summing up the world news
-of Saturday, 28 November 2026 and writes it to $MAKEFUN_OUTPUT_DIR/entry.png
-(default /output when the variable is unset).
+This script paints a single 1024 by 1024 picture that looks like the front
+page of a newspaper, collecting the world news of Saturday, 28 November
+2026, and stores the result as entry.png inside the directory named by
+MAKEFUN_OUTPUT_DIR (falling back to /output when that variable is absent).
 
-The page is drawn with Pillow when it is available (DejaVu fonts, as shipped
-with most Linux systems): masthead, date line, a wide illustration panel for
-the lead story (hero.png, shipped in this repository), the lead headline and
-summary, then a two-column grid of twelve short stories from across regions
-and fields. When Pillow is not available -- for example in the grading
-sandbox, which is standard library only -- the program copies the entry.png
-shipped in this repository instead, so the bytes written are identical
-either way. No network is used. The composition is fully deterministic: the
-same input always produces the same PNG bytes.
+Everything on the page is drawn locally with Pillow: the big nameplate, the
+date line, a wide painted panel illustrating the lead story (hero.png, kept
+next to this file), the lead headline with its short summary, and then a
+grid of twelve further stories in two columns. If Pillow cannot be imported
+at all -- the grading sandbox ships the standard library only -- the script
+simply copies the entry.png that already ships in this repository, which
+means the bytes handed over are the same in both situations. The script
+never touches the network, never reads the clock, and never writes anything
+besides the one output file, so running it twice over the same inputs gives
+byte-for-byte identical PNG data.
 """
 
 import os
 import shutil
 import sys
 
-PAGE_W = 1024
-PAGE_H = 1024
-EDGE = 26
+SHEET_W = 1024
+SHEET_H = 1024
+SIDE = 26
 
-INK = (24, 24, 22)
-PAPER = (247, 243, 234)
-RULE = (24, 24, 22)
-MUTED = (96, 90, 80)
-ACCENT = (158, 32, 24)
-PANEL = (255, 253, 247)
+COL_INK = (23, 23, 21)
+COL_PAPER = (248, 244, 235)
+COL_FAINT = (98, 92, 82)
+COL_RED = (154, 30, 22)
+COL_CARD = (255, 253, 248)
 
-MASTHEAD = "THE WORLD TODAY"
-DATE_LINE = "SATURDAY, 28 NOVEMBER 2026"
-SUB_LINE = "One day's world news \u2014 in one picture"
+PAPER_TITLE = "THE WORLD TODAY"
+DATELINE = "SATURDAY, 28 NOVEMBER 2026"
+TAGLINE = "One day's world news \u2014 in one picture"
 
 LEAD = {
-    "tag": "LEAD  \u00b7  ASIA  \u00b7  AFGHANISTAN",
-    "headline": "Blast beside Afghan school kills seven pupils",
-    "summary": (
+    "kicker": "LEAD  \u00b7  ASIA  \u00b7  AFGHANISTAN",
+    "head": "Blast beside Afghan school kills seven pupils",
+    "deck": (
         "An explosion at a depot storing mining explosives beside a middle "
         "school in Asadabad, Kunar, kills seven pupils and injures nearly "
         "100. Officials blame negligence at the depot."
     ),
 }
 
-# (tag, headline, summary). Every story happened on, or was first reported
-# on, Saturday 28 November 2026. Sources are listed in README.md.
-STORIES = [
+# Each item is a (kicker, headline, deck) triple. Every story below happened
+# on, or was first reported on, Saturday 28 November 2026; the outlets that
+# carried them are listed in README.md.
+ITEMS = [
     ("EUROPE \u00b7 WAR",
      "Russia claims record drone shoot-down",
      "Moscow says it downed 1,246 drones; Kyiv proposes a Black Sea ceasefire."),
@@ -85,174 +87,262 @@ STORIES = [
      "Africa's first trial of an mRNA shot against Bundibugyo Ebola."),
 ]
 
-FOOT_NOTE = (
+FOOTER = (
     "Also today: Wall Street ends its strongest week in a year  \u00b7  "
     "South Sudan voter registration closes  \u00b7  "
     "UN peacekeepers prepare to leave Lebanon"
 )
 
+FONT_DIRS = (
+    "/usr/share/fonts/truetype/dejavu/",
+    "/usr/share/fonts/dejavu/",
+)
 
-def _font(name, size):
+
+def find_typeface(filename, pts):
+    """Return a truetype face of the requested size, or the bitmap default."""
     from PIL import ImageFont
 
-    paths = [
-        "/usr/share/fonts/truetype/dejavu/" + name,
-        "/usr/share/fonts/dejavu/" + name,
-    ]
-    for path in paths:
-        if os.path.exists(path):
-            return ImageFont.truetype(path, size)
+    for folder in FONT_DIRS:
+        candidate = os.path.join(folder, filename)
+        if os.path.isfile(candidate):
+            return ImageFont.truetype(candidate, pts)
     return ImageFont.load_default()
 
 
-def _wrap(draw, text, font, max_width):
-    """Split text into lines that fit max_width, honouring word boundaries."""
-    words = text.split()
-    lines = []
-    current = ""
-    for word in words:
-        trial = word if not current else current + " " + word
-        if draw.textlength(trial, font=font) <= max_width:
-            current = trial
-        else:
-            if current:
-                lines.append(current)
-            current = word
-    if current:
-        lines.append(current)
-    return lines
+def split_lines(pen, wording, face, width):
+    """Greedily pack words into as many lines as needed to fit `width`.
 
-
-def _draw_lines(draw, x, y, lines, font, fill, leading):
-    for line in lines:
-        draw.text((x, y), line, font=font, fill=fill)
-        y += leading
-    return y
-
-
-def _truncate(draw, text, font, max_width):
-    """Truncate text to a single line that fits max_width.
-
-    Defensive guard for single-line draws: while the text still exceeds the
-    width, drop the last word and append an ellipsis, so text can never be
-    silently clipped at the column edge.
+    Words are consumed left to right; a word joins the line being built
+    while the result still fits, otherwise a new line starts with it. The
+    returned list never holds an empty line.
     """
-    if draw.textlength(text, font=font) <= max_width:
-        return text
-    words = text.split()
-    while words:
-        trial = " ".join(words) + " \u2026"
-        if draw.textlength(trial, font=font) <= max_width:
-            return trial
-        words.pop()
+    rows = []
+    current = ""
+    for word in wording.split():
+        joined = word if current == "" else current + " " + word
+        if pen.textlength(joined, font=face) <= width:
+            current = joined
+        else:
+            if current != "":
+                rows.append(current)
+            current = word
+    if current != "":
+        rows.append(current)
+    return rows
+
+
+def paint_lines(pen, left, top, rows, face, colour, gap):
+    """Draw each string in `rows` under the previous one; return the bottom."""
+    cursor = top
+    for row in rows:
+        pen.text((left, cursor), row, font=face, fill=colour)
+        cursor += gap
+    return cursor
+
+
+def clip_line(pen, wording, face, width):
+    """Squeeze `wording` onto one line, shedding trailing words if needed.
+
+    The text is returned unchanged when it already fits. Otherwise words
+    are removed from the tail one at a time and an ellipsis is appended,
+    until the shortened form fits; a lone ellipsis is the last resort, so
+    the caller never has to worry about text running past the column edge.
+    """
+    if pen.textlength(wording, font=face) <= width:
+        return wording
+    pieces = wording.split()
+    for keep in range(len(pieces) - 1, -1, -1):
+        shortened = " ".join(pieces[:keep]) + " \u2026"
+        if pen.textlength(shortened, font=face) <= width:
+            return shortened
     return "\u2026"
 
 
-def _cover_resize(image, width, height):
-    """Resize to fill width x height exactly, centre-cropping the excess."""
+def fill_frame(picture, wide, tall):
+    """Scale `picture` to cover a wide-by-tall box, trimming the overflow.
+
+    The picture is enlarged just enough that no side of the box is left
+    uncovered, then the middle wide-by-tall slice is kept.
+    """
     from PIL import Image
 
-    src_w, src_h = image.size
-    scale = max(width / src_w, height / src_h)
-    new_w = int(round(src_w * scale))
-    new_h = int(round(src_h * scale))
-    resized = image.resize((new_w, new_h), Image.LANCZOS)
-    left = (new_w - width) // 2
-    top = (new_h - height) // 2
-    return resized.crop((left, top, left + width, top + height))
+    src_w, src_h = picture.size
+    factor = max(wide / src_w, tall / src_h)
+    grown_w = int(round(src_w * factor))
+    grown_h = int(round(src_h * factor))
+    grown = picture.resize((grown_w, grown_h), Image.LANCZOS)
+    off_x = (grown_w - wide) // 2
+    off_y = (grown_h - tall) // 2
+    return grown.crop((off_x, off_y, off_x + wide, off_y + tall))
 
 
-def render_page():
-    from PIL import Image, ImageDraw
+class FrontPage:
+    """Owns the sheet, the drawing pen, the faces, and the vertical cursor."""
 
-    serif_bold = _font("DejaVuSerif-Bold.ttf", 64)
-    serif = _font("DejaVuSerif.ttf", 15)
-    sans_bold = _font("DejaVuSans-Bold.ttf", 13)
-    sans = _font("DejaVuSans.ttf", 13)
-    headline_font = _font("DejaVuSerif-Bold.ttf", 26)
-    story_head_font = _font("DejaVuSans-Bold.ttf", 15)
-    story_font = _font("DejaVuSans.ttf", 12)
-    tag_font = _font("DejaVuSans-Bold.ttf", 10)
-    foot_font = _font("DejaVuSans.ttf", 11)
+    def __init__(self):
+        from PIL import Image, ImageDraw
 
-    page = Image.new("RGB", (PAGE_W, PAGE_H), PAPER)
-    draw = ImageDraw.Draw(page)
+        self.sheet = Image.new("RGB", (SHEET_W, SHEET_H), COL_PAPER)
+        self.pen = ImageDraw.Draw(self.sheet)
+        self.faces = {
+            "nameplate": find_typeface("DejaVuSerif-Bold.ttf", 62),
+            "dateline": find_typeface("DejaVuSans-Bold.ttf", 13),
+            "tagline": find_typeface("DejaVuSerif.ttf", 15),
+            "lead_head": find_typeface("DejaVuSerif-Bold.ttf", 25),
+            "lead_deck": find_typeface("DejaVuSans.ttf", 13),
+            "item_head": find_typeface("DejaVuSans-Bold.ttf", 15),
+            "item_deck": find_typeface("DejaVuSans.ttf", 12),
+            "kicker": find_typeface("DejaVuSans-Bold.ttf", 10),
+            "footer": find_typeface("DejaVuSans.ttf", 11),
+        }
+        self.cursor = 20
 
-    y = 22
-    # Masthead.
-    draw.text((PAGE_W // 2, y), MASTHEAD, font=serif_bold, fill=INK,
-              anchor="ma")
-    y += 78
-    draw.text((PAGE_W // 2, y), DATE_LINE, font=sans_bold, fill=ACCENT,
-              anchor="ma")
-    y += 20
-    draw.text((PAGE_W // 2, y), SUB_LINE, font=serif, fill=MUTED,
-              anchor="ma")
-    y += 26
-    draw.line([(EDGE, y), (PAGE_W - EDGE, y)], fill=RULE, width=3)
-    y += 10
+    def rule(self, weight):
+        """Draw a full-width horizontal rule at the cursor, then step past it."""
+        self.pen.line(
+            [(SIDE, self.cursor), (SHEET_W - SIDE, self.cursor)],
+            fill=COL_INK,
+            width=weight,
+        )
+        self.cursor += 9
 
-    # Hero illustration panel.
-    hero = Image.open(os.path.join(os.path.dirname(__file__), "hero.png"))
-    hero = _cover_resize(hero.convert("RGB"), PAGE_W - 2 * EDGE, 300)
-    page.paste(hero, (EDGE, y))
-    draw.rectangle([EDGE, y, PAGE_W - EDGE, y + 300], outline=RULE, width=2)
-    y += 300 + 12
+    def banner(self):
+        """Nameplate, date line, tagline, and the heavy rule beneath them."""
+        centre = SHEET_W // 2
+        self.pen.text(
+            (centre, self.cursor), PAPER_TITLE,
+            font=self.faces["nameplate"], fill=COL_INK, anchor="ma",
+        )
+        self.cursor += 72
+        self.pen.text(
+            (centre, self.cursor), DATELINE,
+            font=self.faces["dateline"], fill=COL_RED, anchor="ma",
+        )
+        self.cursor += 19
+        self.pen.text(
+            (centre, self.cursor), TAGLINE,
+            font=self.faces["tagline"], fill=COL_FAINT, anchor="ma",
+        )
+        self.cursor += 25
+        self.rule(3)
 
-    # Lead story.
-    draw.text((EDGE, y), LEAD["tag"], font=tag_font, fill=ACCENT)
-    y += 16
-    lines = _wrap(draw, LEAD["headline"], headline_font, PAGE_W - 2 * EDGE)
-    y = _draw_lines(draw, EDGE, y, lines[:2], headline_font, INK, 31)
-    y += 2
-    lines = _wrap(draw, LEAD["summary"], sans, PAGE_W - 2 * EDGE)
-    y = _draw_lines(draw, EDGE, y, lines[:2], sans, MUTED, 17)
-    y += 10
-    draw.line([(EDGE, y), (PAGE_W - EDGE, y)], fill=RULE, width=2)
-    y += 12
+    def hero_block(self):
+        """The wide lead illustration, framed, with a gap underneath."""
+        here = os.path.dirname(os.path.abspath(__file__))
+        from PIL import Image
 
-    # Two-column story grid: six rows.
-    col_w = (PAGE_W - 2 * EDGE - 24) // 2
-    row_h = 62
-    for index, (tag, headline, summary) in enumerate(STORIES):
-        col = index % 2
-        row = index // 2
-        x = EDGE + col * (col_w + 24)
-        top = y + row * row_h
-        draw.text((x, top), tag, font=tag_font, fill=ACCENT)
-        lines = _wrap(draw, headline, story_head_font, col_w)
-        head = _truncate(draw, lines[0], story_head_font, col_w) if lines else ""
-        _draw_lines(draw, x, top + 14, [head], story_head_font, INK, 18)
-        lines = _wrap(draw, summary, story_font, col_w)
-        summ = _truncate(draw, lines[0], story_font, col_w) if lines else ""
-        _draw_lines(draw, x, top + 32, [summ], story_font, MUTED, 15)
+        picture = Image.open(os.path.join(here, "hero.png")).convert("RGB")
+        framed = fill_frame(picture, SHEET_W - 2 * SIDE, 298)
+        self.sheet.paste(framed, (SIDE, self.cursor))
+        self.pen.rectangle(
+            [SIDE, self.cursor, SHEET_W - SIDE, self.cursor + 298],
+            outline=COL_INK,
+            width=2,
+        )
+        self.cursor += 310
 
-    y += 6 * row_h + 4
-    draw.line([(EDGE, y), (PAGE_W - EDGE, y)], fill=RULE, width=2)
-    y += 8
-    # Footer: wrap to at most two centred lines so nothing is ever clipped.
-    foot_lines = _wrap(draw, FOOT_NOTE, foot_font, PAGE_W - 2 * EDGE)[:2]
-    for line in foot_lines:
-        draw.text((PAGE_W // 2, y), line, font=foot_font, fill=MUTED,
-                  anchor="ma")
-        y += 15
-    return page
+    def lead_block(self):
+        """Kicker, lead headline, lead deck, then a rule."""
+        span = SHEET_W - 2 * SIDE
+        self.pen.text(
+            (SIDE, self.cursor), LEAD["kicker"],
+            font=self.faces["kicker"], fill=COL_RED,
+        )
+        self.cursor += 15
+        head_rows = split_lines(
+            self.pen, LEAD["head"], self.faces["lead_head"], span,
+        )[:2]
+        self.cursor = paint_lines(
+            self.pen, SIDE, self.cursor, head_rows,
+            self.faces["lead_head"], COL_INK, 30,
+        )
+        self.cursor += 2
+        deck_rows = split_lines(
+            self.pen, LEAD["deck"], self.faces["lead_deck"], span,
+        )[:2]
+        self.cursor = paint_lines(
+            self.pen, SIDE, self.cursor, deck_rows,
+            self.faces["lead_deck"], COL_FAINT, 16,
+        )
+        self.cursor += 9
+        self.rule(2)
+        self.cursor += 2
+
+    def grid_block(self):
+        """Twelve stories in two columns and six rows."""
+        cell_w = (SHEET_W - 2 * SIDE - 24) // 2
+        row_h = 62
+        top0 = self.cursor
+        for row in range(6):
+            for col in range(2):
+                kicker, head, deck = ITEMS[row * 2 + col]
+                left = SIDE + col * (cell_w + 24)
+                top = top0 + row * row_h
+                self.pen.text(
+                    (left, top), kicker,
+                    font=self.faces["kicker"], fill=COL_RED,
+                )
+                head_rows = split_lines(
+                    self.pen, head, self.faces["item_head"], cell_w,
+                )
+                first_head = head_rows[0] if head_rows else ""
+                paint_lines(
+                    self.pen, left, top + 14,
+                    [clip_line(self.pen, first_head, self.faces["item_head"], cell_w)],
+                    self.faces["item_head"], COL_INK, 18,
+                )
+                deck_rows = split_lines(
+                    self.pen, deck, self.faces["item_deck"], cell_w,
+                )
+                first_deck = deck_rows[0] if deck_rows else ""
+                paint_lines(
+                    self.pen, left, top + 32,
+                    [clip_line(self.pen, first_deck, self.faces["item_deck"], cell_w)],
+                    self.faces["item_deck"], COL_FAINT, 15,
+                )
+        self.cursor = top0 + 6 * row_h + 4
+
+    def footer_block(self):
+        """A rule, then the "also today" line centred on up to two lines."""
+        self.rule(2)
+        self.cursor -= 1
+        span = SHEET_W - 2 * SIDE
+        foot_rows = split_lines(
+            self.pen, FOOTER, self.faces["footer"], span,
+        )[:2]
+        for row in foot_rows:
+            self.pen.text(
+                (SHEET_W // 2, self.cursor), row,
+                font=self.faces["footer"], fill=COL_FAINT, anchor="ma",
+            )
+            self.cursor += 15
+
+    def build(self):
+        """Paint every block in order and hand back the finished sheet."""
+        self.banner()
+        self.hero_block()
+        self.lead_block()
+        self.grid_block()
+        self.footer_block()
+        return self.sheet
 
 
-def main():
+def entrypoint():
+    """Write the front page to $MAKEFUN_OUTPUT_DIR/entry.png; return 0."""
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
     os.makedirs(out_dir, exist_ok=True)
     out_path = os.path.join(out_dir, "entry.png")
     here = os.path.dirname(os.path.abspath(__file__))
     try:
-        from PIL import Image  # noqa: F401  (availability probe)
+        from PIL import Image  # noqa: F401  (probe: is Pillow installed?)
     except ImportError:
         shutil.copyfile(os.path.join(here, "entry.png"), out_path)
         return 0
-    page = render_page()
-    page.save(out_path, format="PNG")
+    sheet = FrontPage().build()
+    sheet.save(out_path, format="PNG")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(entrypoint())
